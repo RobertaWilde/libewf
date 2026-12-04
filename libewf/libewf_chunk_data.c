@@ -1183,6 +1183,78 @@ int libewf_chunk_data_pack(
 
 			goto on_error;
 		}
+	}
+	if( libewf_chunk_data_append_checksum_and_padding(
+	     chunk_data,
+	     chunk_data->checksum,
+	     ( ( pack_flags & LIBEWF_PACK_FLAG_CALCULATE_CHECKSUM ) != 0 ) ? 1 : 0,
+	     ( ( pack_flags & LIBEWF_PACK_FLAG_ADD_ALIGNMENT_PADDING ) != 0 ) ? 1 : 0,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to append chunk checksum or alignment padding.",
+		 function );
+
+		goto on_error;
+	}
+	chunk_data->range_flags |= LIBEWF_RANGE_FLAG_IS_PACKED;
+
+	return( 1 );
+
+on_error:
+	if( chunk_data->compressed_data != NULL )
+	{
+		memory_free(
+		 chunk_data->compressed_data );
+
+		chunk_data->compressed_data = NULL;
+	}
+	chunk_data->compressed_data_size = 0;
+
+	return( -1 );
+}
+
+/* Appends the chunk checksum trailer and optionally the alignment padding
+ * Returns 1 if successful or -1 on error
+ */
+int libewf_chunk_data_append_checksum_and_padding(
+     libewf_chunk_data_t *chunk_data,
+     uint32_t checksum_value,
+     uint8_t append_checksum,
+     uint8_t add_alignment_padding,
+     libcerror_error_t **error )
+{
+	static char *function = "libewf_chunk_data_append_checksum_and_padding";
+
+	if( chunk_data == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid chunk data.",
+		 function );
+
+		return( -1 );
+	}
+	if( chunk_data->data == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_VALUE_MISSING,
+		 "%s: invalid chunk data - missing data.",
+		 function );
+
+		return( -1 );
+	}
+	if( append_checksum != 0 )
+	{
+		chunk_data->checksum = checksum_value;
+
 		if( ( chunk_data->data_size + 4 ) <= chunk_data->allocated_data_size )
 		{
 			byte_stream_copy_from_uint32_little_endian(
@@ -1193,11 +1265,11 @@ int libewf_chunk_data_pack(
 		}
 		else
 		{
-			chunk_data->chunk_io_flags = LIBEWF_CHUNK_IO_FLAG_CHECKSUM_SET;
+			chunk_data->chunk_io_flags |= LIBEWF_CHUNK_IO_FLAG_CHECKSUM_SET;
 		}
-		chunk_data->range_flags = LIBEWF_RANGE_FLAG_HAS_CHECKSUM;
+		chunk_data->range_flags |= LIBEWF_RANGE_FLAG_HAS_CHECKSUM;
 	}
-	if( ( pack_flags & LIBEWF_PACK_FLAG_ADD_ALIGNMENT_PADDING ) != 0 )
+	if( add_alignment_padding != 0 )
 	{
 		chunk_data->padding_size = chunk_data->data_size % 16;
 
@@ -1215,7 +1287,7 @@ int libewf_chunk_data_pack(
 			 "%s: invalid chunk data - allocated data size value too small.",
 			 function );
 
-			goto on_error;
+			return( -1 );
 		}
 		if( memory_set(
 		     &( ( chunk_data->data )[ chunk_data->data_size ] ),
@@ -1229,24 +1301,10 @@ int libewf_chunk_data_pack(
 			 "%s: unable to clear alignment padding.",
 			 function );
 
-			goto on_error;
+			return( -1 );
 		}
 	}
-	chunk_data->range_flags |= LIBEWF_RANGE_FLAG_IS_PACKED;
-
 	return( 1 );
-
-on_error:
-	if( chunk_data->compressed_data != NULL )
-	{
-		memory_free(
-		 chunk_data->compressed_data );
-
-		chunk_data->compressed_data = NULL;
-	}
-	chunk_data->compressed_data_size = 0;
-
-	return( -1 );
 }
 
 /* Unpacks the chunk data

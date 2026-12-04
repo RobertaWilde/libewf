@@ -1,0 +1,9 @@
+{
+  "key": "256m-deferred.new",
+  "tool": "ewfverify-uid66754",
+  "rc": 0,
+  "result": "SUCCESS",
+  "md5": "c1f68bfc12ada630c90c800c712317e6",
+  "image": "/dev/shm/libewf-checksum-acceptance/256m-deferred-r1.E01",
+  "log": "/home/dev/feedback/uid66754/acceptance/results/external/256m-deferred.new.txt"
+}

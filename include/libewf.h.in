@@ -733,6 +733,74 @@ int libewf_handle_set_compression_values(
      uint8_t compression_flags,
      libewf_error_t **error );
 
+/* Retrieves the chunk checksum calculation mode and worker thread count
+ *
+ * The mode is one of LIBEWF_CHECKSUM_MODE_SYNC, LIBEWF_CHECKSUM_MODE_PARALLEL
+ * or LIBEWF_CHECKSUM_MODE_DEFERRED as defined in libewf/definitions.h.
+ * The number_of_threads value of 0 or a negative value indicates the default
+ * number of worker threads.
+ *
+ * Returns 1 if successful or -1 on error
+ */
+LIBEWF_EXTERN \
+int libewf_handle_get_checksum_mode(
+     libewf_handle_t *handle,
+     int *checksum_mode,
+     int *number_of_threads,
+     libewf_error_t **error );
+
+/* Sets the chunk checksum calculation mode and worker thread count
+ *
+ * This is the throughput versus checksum-integrity trade-off switch for the
+ * write path. The setting must be declared explicitly before the first
+ * write and cannot be changed afterwards.
+ *
+ * LIBEWF_CHECKSUM_MODE_SYNC (the default) calculates every chunk Adler-32
+ * checksum inline on the calling thread, preserving the historical behavior.
+ * Passing this mode explicitly declares that deferred checksum calculation
+ * is disabled.
+ *
+ * LIBEWF_CHECKSUM_MODE_PARALLEL calculates chunk checksums concurrently on
+ * a worker thread pool. Each checksum is completed and attached before its
+ * chunk is written, so the produced image is byte-for-byte compatible with
+ * the synchronous path.
+ *
+ * LIBEWF_CHECKSUM_MODE_DEFERRED calculates chunk checksums in the background
+ * while chunks are written with a placeholder checksum. The checksums are
+ * backfilled into the chunk trailers when the handle is closed. This gives
+ * the highest write throughput; the checksums are only guaranteed to be
+ * present and correct after the handle has been closed successfully.
+ *
+ * number_of_threads selects the worker pool size. A value of 0 or a negative
+ * value selects the default (the number of available processor cores,
+ * capped at 16). For LIBEWF_CHECKSUM_MODE_SYNC the thread count is ignored.
+ *
+ * Returns 1 if successful or -1 on error
+ */
+LIBEWF_EXTERN \
+int libewf_handle_set_checksum_mode(
+     libewf_handle_t *handle,
+     int checksum_mode,
+     int number_of_threads,
+     libewf_error_t **error );
+
+/* Retrieves statistics about offloaded chunk checksum calculations
+ *
+ * number_of_chunks and number_of_bytes report the chunks and payload bytes
+ * for which checksum calculation was submitted to the scheduler.
+ * number_of_worker_threads reports the effective scheduler thread count
+ * (0 for the synchronous mode).
+ *
+ * Returns 1 if successful or -1 on error
+ */
+LIBEWF_EXTERN \
+int libewf_handle_get_checksum_statistics(
+     libewf_handle_t *handle,
+     uint64_t *number_of_chunks,
+     uint64_t *number_of_bytes,
+     int *number_of_worker_threads,
+     libewf_error_t **error );
+
 /* Retrieves the size of the contained (media) data
  * This function will compensate for a media_size that is not a multitude of bytes_per_sector
  * Returns 1 if successful or -1 on error

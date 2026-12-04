@@ -1,0 +1,9 @@
+{
+  "key": "64m-parallel.baseline",
+  "tool": "baseline-ewfverify-20261110",
+  "rc": 0,
+  "result": "SUCCESS",
+  "md5": "3a9b07b78ade6ca5d585fd538213aa1a",
+  "image": "/dev/shm/libewf-checksum-acceptance/64m-parallel-r2.E01",
+  "log": "/home/dev/feedback/uid66754/acceptance/results/external/64m-parallel.baseline.txt"
+}

@@ -3481,6 +3481,7 @@ ssize_t libewf_write_io_handle_write_new_chunk_create_chunk(
          uint64_t chunk_index,
          libewf_chunk_data_t *chunk_data,
          size_t input_data_size,
+         off64_t *chunk_data_offset,
          libcerror_error_t **error )
 {
 	libewf_chunk_descriptor_t *chunk_descriptor = NULL;
@@ -3523,6 +3524,11 @@ ssize_t libewf_write_io_handle_write_new_chunk_create_chunk(
 		return( -1 );
 	}
 	chunk_offset = write_io_handle->current_segment_file->current_offset;
+
+	if( chunk_data_offset != NULL )
+	{
+		*chunk_data_offset = chunk_offset;
+	}
 
 #if defined( HAVE_DEBUG_OUTPUT )
 	if( libcnotify_verbose != 0 )
@@ -3646,6 +3652,7 @@ ssize_t libewf_write_io_handle_write_new_chunk(
          uint64_t chunk_index,
          libewf_chunk_data_t *chunk_data,
          size_t input_data_size,
+         off64_t *chunk_data_offset,
          libcerror_error_t **error )
 {
 	libewf_segment_file_t *safe_segment_file = NULL;
@@ -3802,6 +3809,7 @@ ssize_t libewf_write_io_handle_write_new_chunk(
 	               chunk_index,
 	               chunk_data,
 	               input_data_size,
+	               chunk_data_offset,
 	               error );
 
 	if( write_count < 0 )

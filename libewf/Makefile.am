@@ -46,6 +46,7 @@ libewf_la_SOURCES = \
 	libewf_case_data.c libewf_case_data.h \
 	libewf_case_data_section.c libewf_case_data_section.h \
 	libewf_checksum.c libewf_checksum.h \
+	libewf_checksum_scheduler.c libewf_checksum_scheduler.h \
 	libewf_chunk_data.c libewf_chunk_data.h \
 	libewf_chunk_descriptor.c libewf_chunk_descriptor.h \
 	libewf_chunk_group.c libewf_chunk_group.h \

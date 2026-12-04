@@ -351,6 +351,7 @@ ssize_t libewf_write_io_handle_write_new_chunk_create_chunk(
          uint64_t chunk_index,
          libewf_chunk_data_t *chunk_data,
          size_t input_data_size,
+         off64_t *chunk_data_offset,
          libcerror_error_t **error );
 
 ssize_t libewf_write_io_handle_write_new_chunk(
@@ -368,6 +369,7 @@ ssize_t libewf_write_io_handle_write_new_chunk(
          uint64_t chunk_index,
          libewf_chunk_data_t *chunk_data,
          size_t input_data_size,
+         off64_t *chunk_data_offset,
          libcerror_error_t **error );
 
 int libewf_write_io_handle_finalize_write_sections_corrections(

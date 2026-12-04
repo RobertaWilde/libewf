@@ -52,6 +52,8 @@ extern "C" {
 
 typedef struct libewf_internal_handle libewf_internal_handle_t;
 
+typedef struct libewf_checksum_scheduler libewf_checksum_scheduler_t;
+
 struct libewf_internal_handle
 {
 	/* The IO handle
@@ -109,6 +111,37 @@ struct libewf_internal_handle
 	/* The current chunk data
 	 */
 	libewf_chunk_data_t *chunk_data;
+
+	/* The chunk checksum calculation mode (LIBEWF_CHECKSUM_MODE_*)
+	 */
+	uint8_t checksum_mode;
+
+	/* The number of worker threads for parallel/deferred checksum calculation
+	 * A value of 0 or negative selects the default number of threads
+	 */
+	int number_of_checksum_threads;
+
+	/* The chunk checksum scheduler (NULL for synchronous mode)
+	 */
+	libewf_checksum_scheduler_t *checksum_scheduler;
+
+	/* The ordered chunks waiting for eager checksum completion and writing
+	 * (LIBEWF_CHECKSUM_MODE_PARALLEL)
+	 */
+	libcdata_array_t *checksum_pipeline;
+
+	/* The deferred chunk checksum backfill records
+	 * (LIBEWF_CHECKSUM_MODE_DEFERRED)
+	 */
+	libcdata_array_t *checksum_backfill;
+
+	/* The number of chunks for which a checksum was offloaded
+	 */
+	uint64_t number_of_checksum_chunks;
+
+	/* The total number of bytes for which a checksum was offloaded
+	 */
+	uint64_t number_of_checksum_bytes;
 
 	/* The date format for certain header values
 	 */
@@ -561,6 +594,28 @@ int libewf_handle_set_compression_values(
      libewf_handle_t *handle,
      int8_t compression_level,
      uint8_t compression_flags,
+     libcerror_error_t **error );
+
+LIBEWF_EXTERN \
+int libewf_handle_get_checksum_mode(
+     libewf_handle_t *handle,
+     int *checksum_mode,
+     int *number_of_threads,
+     libcerror_error_t **error );
+
+LIBEWF_EXTERN \
+int libewf_handle_set_checksum_mode(
+     libewf_handle_t *handle,
+     int checksum_mode,
+     int number_of_threads,
+     libcerror_error_t **error );
+
+LIBEWF_EXTERN \
+int libewf_handle_get_checksum_statistics(
+     libewf_handle_t *handle,
+     uint64_t *number_of_chunks,
+     uint64_t *number_of_bytes,
+     int *number_of_worker_threads,
      libcerror_error_t **error );
 
 LIBEWF_EXTERN \

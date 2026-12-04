@@ -1,0 +1,9 @@
+{
+  "key": "64m-deferred.new",
+  "tool": "ewfverify-uid66754",
+  "rc": 0,
+  "result": "SUCCESS",
+  "md5": "3a9b07b78ade6ca5d585fd538213aa1a",
+  "image": "/dev/shm/libewf-checksum-acceptance/64m-deferred-r1.E01",
+  "log": "/home/dev/feedback/uid66754/acceptance/results/external/64m-deferred.new.txt"
+}

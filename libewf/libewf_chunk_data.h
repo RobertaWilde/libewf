@@ -154,6 +154,23 @@ int libewf_chunk_data_pack(
      uint8_t pack_flags,
      libcerror_error_t **error );
 
+/* Appends the chunk checksum trailer and optionally the alignment padding
+ *
+ * If append_checksum is non-zero the checksum value is written as a
+ * little-endian 32-bit value after the chunk data, either inline in the
+ * data buffer or as a separate write when there is no room.
+ * If add_alignment_padding is non-zero the chunk data is padded to a
+ * 16-byte boundary.
+ *
+ * Returns 1 if successful or -1 on error
+ */
+int libewf_chunk_data_append_checksum_and_padding(
+     libewf_chunk_data_t *chunk_data,
+     uint32_t checksum_value,
+     uint8_t append_checksum,
+     uint8_t add_alignment_padding,
+     libcerror_error_t **error );
+
 int libewf_chunk_data_unpack(
      libewf_chunk_data_t *chunk_data,
      libewf_io_handle_t *io_handle,

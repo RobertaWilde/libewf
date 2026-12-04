@@ -28,7 +28,9 @@
 #include "libewf_analytical_data.h"
 #include "libewf_case_data.h"
 #include "libewf_case_data_section.h"
+#include "libewf_checksum_scheduler.h"
 #include "libewf_chunk_data.h"
+#include "libewf_chunk_descriptor.h"
 #include "libewf_chunk_table.h"
 #include "libewf_codepage.h"
 #include "libewf_compression.h"
@@ -76,6 +78,15 @@
 
 #include "ewf_data.h"
 #include "ewf_file_header.h"
+
+/* Forward declarations of chunk checksum pipeline helpers */
+static int libewf_internal_handle_backfill_deferred_checksums(
+     libewf_internal_handle_t *internal_handle,
+     libbfio_pool_t *file_io_pool,
+     libcerror_error_t **error );
+
+static void libewf_internal_handle_checksum_resources_free(
+     libewf_internal_handle_t *internal_handle );
 
 /* Creates a handle
  * Make sure the value handle is referencing, is set to NULL
@@ -208,6 +219,34 @@ int libewf_handle_initialize(
 
 		goto on_error;
 	}
+	if( libcdata_array_initialize(
+	     &( internal_handle->checksum_pipeline ),
+	     0,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_INITIALIZE_FAILED,
+		 "%s: unable to create checksum pipeline array.",
+		 function );
+
+		goto on_error;
+	}
+	if( libcdata_array_initialize(
+	     &( internal_handle->checksum_backfill ),
+	     0,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_INITIALIZE_FAILED,
+		 "%s: unable to create checksum backfill array.",
+		 function );
+
+		goto on_error;
+	}
 	if( libewf_segment_table_initialize(
 	     &( internal_handle->segment_table ),
 	     internal_handle->io_handle,
@@ -248,6 +287,20 @@ int libewf_handle_initialize(
 on_error:
 	if( internal_handle != NULL )
 	{
+		if( internal_handle->checksum_backfill != NULL )
+		{
+			libcdata_array_free(
+			 &( internal_handle->checksum_backfill ),
+			 NULL,
+			 NULL );
+		}
+		if( internal_handle->checksum_pipeline != NULL )
+		{
+			libcdata_array_free(
+			 &( internal_handle->checksum_pipeline ),
+			 NULL,
+			 NULL );
+		}
 		if( internal_handle->acquiry_errors != NULL )
 		{
 			libcdata_range_list_free(
@@ -427,6 +480,8 @@ int libewf_handle_free(
 
 			result = -1;
 		}
+		libewf_internal_handle_checksum_resources_free(
+		 internal_handle );
 		memory_free(
 		 internal_handle );
 	}
@@ -4732,6 +4787,1191 @@ ssize_t libewf_handle_read_buffer_at_offset(
 	return( read_count );
 }
 
+/* -------------------------------------------------------------------------
+ * Chunk checksum parallel and deferred calculation
+ * ------------------------------------------------------------------------- */
+
+typedef struct libewf_checksum_pipeline_entry libewf_checksum_pipeline_entry_t;
+
+struct libewf_checksum_pipeline_entry
+{
+	/* The chunk index
+	 */
+	uint64_t chunk_index;
+
+	/* The packed chunk data (owned until the entry is written and freed)
+	 */
+	libewf_chunk_data_t *chunk_data;
+
+	/* The number of media data bytes in the chunk before packing
+	 */
+	size_t input_data_size;
+
+	/* The asynchronous Adler-32 checksum job (borrows chunk_data->data)
+	 */
+	libewf_checksum_job_t *checksum_job;
+};
+
+typedef struct libewf_checksum_backfill_entry libewf_checksum_backfill_entry_t;
+
+struct libewf_checksum_backfill_entry
+{
+	/* The file IO pool entry the chunk was written to
+	 */
+	int file_io_pool_entry;
+
+	/* The absolute offset of the 4-byte checksum trailer in the segment file
+	 */
+	off64_t checksum_offset;
+
+	/* The asynchronous Adler-32 checksum job (owns a copy of the payload)
+	 */
+	libewf_checksum_job_t *checksum_job;
+};
+
+/* Retrieves (and lazily creates) the checksum scheduler for the configured mode
+ * Returns 1 if successful (scheduler may be NULL for synchronous mode) or -1 on error
+ */
+static int libewf_internal_handle_get_checksum_scheduler(
+     libewf_internal_handle_t *internal_handle,
+     libewf_checksum_scheduler_t **scheduler,
+     libcerror_error_t **error )
+{
+	static char *function = "libewf_internal_handle_get_checksum_scheduler";
+	int number_of_threads = 0;
+
+	if( internal_handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid internal handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( scheduler == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid scheduler.",
+		 function );
+
+		return( -1 );
+	}
+	*scheduler = NULL;
+
+	if( internal_handle->checksum_mode == LIBEWF_CHECKSUM_MODE_SYNC )
+	{
+		return( 1 );
+	}
+	if( internal_handle->checksum_scheduler == NULL )
+	{
+		number_of_threads = internal_handle->number_of_checksum_threads;
+
+		if( number_of_threads <= 0 )
+		{
+			number_of_threads = libewf_checksum_scheduler_get_default_number_of_threads();
+		}
+		if( libewf_checksum_scheduler_initialize(
+		     &( internal_handle->checksum_scheduler ),
+		     number_of_threads,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_INITIALIZE_FAILED,
+			 "%s: unable to initialize checksum scheduler.",
+			 function );
+
+			return( -1 );
+		}
+	}
+	*scheduler = internal_handle->checksum_scheduler;
+
+	return( 1 );
+}
+
+/* Writes a single pipeline entry: waits for its checksum, attaches the
+ * checksum trailer and writes the chunk in order
+ * Returns 1 if successful or -1 on error
+ */
+static int libewf_internal_handle_write_pipeline_entry(
+     libewf_internal_handle_t *internal_handle,
+     libbfio_pool_t *file_io_pool,
+     libewf_checksum_pipeline_entry_t *entry,
+     ssize_t *write_count_out,
+     libcerror_error_t **error )
+{
+	static char *function  = "libewf_internal_handle_write_pipeline_entry";
+	uint32_t checksum_value = 0;
+	ssize_t write_count     = 0;
+
+	if( internal_handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid internal handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( file_io_pool == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid file IO pool.",
+		 function );
+
+		return( -1 );
+	}
+	if( entry == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid pipeline entry.",
+		 function );
+
+		return( -1 );
+	}
+	if( entry->checksum_job != NULL )
+	{
+		if( libewf_checksum_job_wait(
+		     entry->checksum_job,
+		     &checksum_value,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_GENERIC,
+			 "%s: unable to calculate checksum for chunk: %" PRIu64 ".",
+			 function,
+			 entry->chunk_index );
+
+			return( -1 );
+		}
+		if( libewf_chunk_data_append_checksum_and_padding(
+		     entry->chunk_data,
+		     checksum_value,
+		     1,
+		     0,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+			 "%s: unable to attach checksum for chunk: %" PRIu64 ".",
+			 function,
+			 entry->chunk_index );
+
+			return( -1 );
+		}
+		if( libewf_checksum_job_free(
+		     &( entry->checksum_job ),
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
+			 "%s: unable to free checksum job for chunk: %" PRIu64 ".",
+			 function,
+			 entry->chunk_index );
+
+			return( -1 );
+		}
+	}
+	write_count = libewf_write_io_handle_write_new_chunk(
+	               internal_handle->write_io_handle,
+	               internal_handle->io_handle,
+	               file_io_pool,
+	               internal_handle->media_values,
+	               internal_handle->segment_table,
+	               internal_handle->header_values,
+	               internal_handle->hash_values,
+	               internal_handle->hash_sections,
+	               internal_handle->sessions,
+	               internal_handle->tracks,
+	               internal_handle->acquiry_errors,
+	               entry->chunk_index,
+	               entry->chunk_data,
+	               entry->input_data_size,
+	               NULL,
+	               error );
+
+	if( write_count <= 0 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_IO,
+		 LIBCERROR_IO_ERROR_WRITE_FAILED,
+		 "%s: unable to write chunk: %" PRIu64 ".",
+		 function,
+		 entry->chunk_index );
+
+		return( -1 );
+	}
+	if( libewf_chunk_data_free(
+	     &( entry->chunk_data ),
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
+		 "%s: unable to free chunk data for chunk: %" PRIu64 ".",
+		 function,
+		 entry->chunk_index );
+
+		return( -1 );
+	}
+	if( write_count_out != NULL )
+	{
+		*write_count_out = write_count;
+	}
+	return( 1 );
+}
+
+/* Drains (writes in order) pending parallel pipeline entries
+ *
+ * If drain_all is non-zero all entries are written; otherwise entries are
+ * written until at most maximum_pending entries remain.
+ * Returns 1 if successful or -1 on error
+ */
+static int libewf_internal_handle_drain_checksum_pipeline(
+     libewf_internal_handle_t *internal_handle,
+     libbfio_pool_t *file_io_pool,
+     int drain_all,
+     int maximum_pending,
+     ssize_t *total_write_count,
+     libcerror_error_t **error )
+{
+	static char *function = "libewf_internal_handle_drain_checksum_pipeline";
+	libewf_checksum_pipeline_entry_t *entry = NULL;
+	intptr_t *entry_value                 = NULL;
+	int number_of_entries                 = 0;
+	int pending_limit                     = 0;
+	ssize_t write_count                   = 0;
+
+	if( internal_handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid internal handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( drain_all != 0 )
+	{
+		/* Drain every entry: keep at most 0 pending. */
+		pending_limit = 0;
+	}
+	else if( maximum_pending > 0 )
+	{
+		pending_limit = maximum_pending;
+	}
+	else
+	{
+		pending_limit = 0;
+	}
+	while( 1 )
+	{
+		if( libcdata_array_get_number_of_entries(
+		     internal_handle->checksum_pipeline,
+		     &number_of_entries,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_GET_FAILED,
+			 "%s: unable to retrieve number of pipeline entries.",
+			 function );
+
+			return( -1 );
+		}
+		if( number_of_entries <= pending_limit )
+		{
+			break;
+		}
+		entry_value = NULL;
+
+		if( libcdata_array_remove_entry(
+		     internal_handle->checksum_pipeline,
+		     0,
+		     &entry_value,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_REMOVE_FAILED,
+			 "%s: unable to remove pipeline entry.",
+			 function );
+
+			return( -1 );
+		}
+		entry = (libewf_checksum_pipeline_entry_t *) entry_value;
+
+		if( libewf_internal_handle_write_pipeline_entry(
+		     internal_handle,
+		     file_io_pool,
+		     entry,
+		     &write_count,
+		     error ) != 1 )
+		{
+			memory_free(
+			 entry );
+
+			return( -1 );
+		}
+		if( total_write_count != NULL )
+		{
+			*total_write_count += write_count;
+		}
+		memory_free(
+		 entry );
+	}
+	return( 1 );
+}
+
+/* Backfills deferred chunk checksums into the already written chunk trailers
+ *
+ * Waits for all background checksum jobs and writes the little-endian
+ * Adler-32 values at the recorded trailer offsets. Must be called after
+ * the write finalization and before the file IO pool is closed.
+ * Returns 1 if successful or -1 on error
+ */
+static int libewf_internal_handle_backfill_deferred_checksums(
+     libewf_internal_handle_t *internal_handle,
+     libbfio_pool_t *file_io_pool,
+     libcerror_error_t **error )
+{
+	static char *function = "libewf_internal_handle_backfill_deferred_checksums";
+	libewf_checksum_backfill_entry_t *entry = NULL;
+	intptr_t *entry_value                  = NULL;
+	uint8_t checksum_buffer[ 4 ];
+	uint32_t checksum_value                 = 0;
+	int number_of_entries                   = 0;
+	ssize_t write_count                     = 0;
+
+	if( internal_handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid internal handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( file_io_pool == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid file IO pool.",
+		 function );
+
+		return( -1 );
+	}
+	while( 1 )
+	{
+		if( libcdata_array_get_number_of_entries(
+		     internal_handle->checksum_backfill,
+		     &number_of_entries,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_GET_FAILED,
+			 "%s: unable to retrieve number of backfill entries.",
+			 function );
+
+			return( -1 );
+		}
+		if( number_of_entries == 0 )
+		{
+			break;
+		}
+		entry_value = NULL;
+
+		if( libcdata_array_remove_entry(
+		     internal_handle->checksum_backfill,
+		     0,
+		     &entry_value,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_REMOVE_FAILED,
+			 "%s: unable to remove backfill entry.",
+			 function );
+
+			return( -1 );
+		}
+		entry = (libewf_checksum_backfill_entry_t *) entry_value;
+
+		if( libewf_checksum_job_wait(
+		     entry->checksum_job,
+		     &checksum_value,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_GENERIC,
+			 "%s: unable to calculate deferred checksum.",
+			 function );
+
+			libewf_checksum_job_free(
+			 &( entry->checksum_job ),
+			 NULL );
+			memory_free(
+			 entry );
+
+			return( -1 );
+		}
+		if( libewf_checksum_job_free(
+		     &( entry->checksum_job ),
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
+			 "%s: unable to free deferred checksum job.",
+			 function );
+
+			memory_free(
+			 entry );
+
+			return( -1 );
+		}
+		byte_stream_copy_from_uint32_little_endian(
+		 checksum_buffer,
+		 checksum_value );
+
+		write_count = libbfio_pool_write_buffer_at_offset(
+		               file_io_pool,
+		               entry->file_io_pool_entry,
+		               checksum_buffer,
+		               sizeof( checksum_buffer ),
+		               entry->checksum_offset,
+		               error );
+
+		if( write_count != (ssize_t) sizeof( checksum_buffer ) )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_IO,
+			 LIBCERROR_IO_ERROR_WRITE_FAILED,
+			 "%s: unable to backfill checksum at offset: %" PRIi64 ".",
+			 function,
+			 (int64_t) entry->checksum_offset );
+
+			memory_free(
+			 entry );
+
+			return( -1 );
+		}
+		memory_free(
+		 entry );
+	}
+	return( 1 );
+}
+
+/* Frees any remaining checksum pipeline and backfill resources
+ *
+ * Used when the handle is freed without a successful close.
+ */
+static void libewf_internal_handle_checksum_resources_free(
+     libewf_internal_handle_t *internal_handle )
+{
+	libewf_checksum_pipeline_entry_t *pipeline_entry = NULL;
+	libewf_checksum_backfill_entry_t *backfill_entry = NULL;
+	intptr_t *entry_value                          = NULL;
+	uint32_t checksum_value                        = 0;
+
+	if( internal_handle == NULL )
+	{
+		return;
+	}
+	if( internal_handle->checksum_pipeline != NULL )
+	{
+		while( 1 )
+		{
+			entry_value = NULL;
+
+			if( libcdata_array_remove_entry(
+			     internal_handle->checksum_pipeline,
+			     0,
+			     &entry_value,
+			     NULL ) != 1 )
+			{
+				break;
+			}
+			pipeline_entry = (libewf_checksum_pipeline_entry_t *) entry_value;
+
+			if( pipeline_entry->checksum_job != NULL )
+			{
+				libewf_checksum_job_wait(
+				 pipeline_entry->checksum_job,
+				 &checksum_value,
+				 NULL );
+				libewf_checksum_job_free(
+				 &( pipeline_entry->checksum_job ),
+				 NULL );
+			}
+			if( pipeline_entry->chunk_data != NULL )
+			{
+				libewf_chunk_data_free(
+				 &( pipeline_entry->chunk_data ),
+				 NULL );
+			}
+			memory_free(
+			 pipeline_entry );
+		}
+		libcdata_array_free(
+		 &( internal_handle->checksum_pipeline ),
+		 NULL,
+		 NULL );
+	}
+	if( internal_handle->checksum_backfill != NULL )
+	{
+		while( 1 )
+		{
+			entry_value = NULL;
+
+			if( libcdata_array_remove_entry(
+			     internal_handle->checksum_backfill,
+			     0,
+			     &entry_value,
+			     NULL ) != 1 )
+			{
+				break;
+			}
+			backfill_entry = (libewf_checksum_backfill_entry_t *) entry_value;
+
+			if( backfill_entry->checksum_job != NULL )
+			{
+				libewf_checksum_job_wait(
+				 backfill_entry->checksum_job,
+				 &checksum_value,
+				 NULL );
+				libewf_checksum_job_free(
+				 &( backfill_entry->checksum_job ),
+				 NULL );
+			}
+			memory_free(
+			 backfill_entry );
+		}
+		libcdata_array_free(
+		 &( internal_handle->checksum_backfill ),
+		 NULL,
+		 NULL );
+	}
+	if( internal_handle->checksum_scheduler != NULL )
+	{
+		libewf_checksum_scheduler_free(
+		 &( internal_handle->checksum_scheduler ),
+		 NULL );
+	}
+}
+
+/* Processes one completed chunk according to the configured checksum mode
+ *
+ * The caller transfers ownership of chunk_data to this function.
+ * For LIBEWF_CHECKSUM_MODE_SYNC the chunk is packed and written inline.
+ * For LIBEWF_CHECKSUM_MODE_PARALLEL the checksum is calculated by the worker
+ * pool and the chunk joins an ordered pipeline that is drained to a bounded
+ * window. For LIBEWF_CHECKSUM_MODE_DEFERRED the chunk is written immediately
+ * with a placeholder checksum and the real checksum is recorded for
+ * backfilling at close.
+ *
+ * Returns 1 if successful or -1 on error
+ */
+static int libewf_internal_handle_process_completed_chunk(
+     libewf_internal_handle_t *internal_handle,
+     libbfio_pool_t *file_io_pool,
+     uint64_t chunk_index,
+     libewf_chunk_data_t *chunk_data,
+     size_t input_data_size,
+     ssize_t *write_count_out,
+     libcerror_error_t **error )
+{
+	static char *function = "libewf_internal_handle_process_completed_chunk";
+	libewf_checksum_scheduler_t *scheduler = NULL;
+	libewf_checksum_job_t *checksum_job = NULL;
+	libewf_checksum_pipeline_entry_t *pipeline_entry = NULL;
+	libewf_checksum_backfill_entry_t *backfill_entry = NULL;
+	uint8_t effective_pack_flags = 0;
+	uint8_t offload_pack_flags = 0;
+	int number_of_worker_threads = 0;
+	int entry_index = 0;
+	off64_t chunk_offset = 0;
+	size_t checksum_payload_size = 0;
+	ssize_t write_count = 0;
+
+	if( internal_handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid internal handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( file_io_pool == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid file IO pool.",
+		 function );
+
+		return( -1 );
+	}
+	if( chunk_data == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid chunk data.",
+		 function );
+
+		return( -1 );
+	}
+	if( internal_handle->write_io_handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_VALUE_MISSING,
+		 "%s: invalid handle - missing write IO handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( ( internal_handle->checksum_mode != LIBEWF_CHECKSUM_MODE_SYNC )
+	 && ( internal_handle->checksum_mode != LIBEWF_CHECKSUM_MODE_PARALLEL )
+	 && ( internal_handle->checksum_mode != LIBEWF_CHECKSUM_MODE_DEFERRED ) )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_UNSUPPORTED_VALUE,
+		 "%s: unsupported checksum mode: %d.",
+		 function,
+		 (int) internal_handle->checksum_mode );
+
+		return( -1 );
+	}
+	if( internal_handle->checksum_mode == LIBEWF_CHECKSUM_MODE_SYNC )
+	{
+		if( libewf_chunk_data_pack(
+		     chunk_data,
+		     internal_handle->io_handle,
+		     internal_handle->write_io_handle->compressed_zero_byte_empty_block,
+		     internal_handle->write_io_handle->compressed_zero_byte_empty_block_size,
+		     internal_handle->write_io_handle->pack_flags,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_GENERIC,
+			 "%s: unable to pack chunk: %" PRIu64 " data.",
+			 function,
+			 chunk_index );
+
+			return( -1 );
+		}
+		write_count = libewf_write_io_handle_write_new_chunk(
+		               internal_handle->write_io_handle,
+		               internal_handle->io_handle,
+		               file_io_pool,
+		               internal_handle->media_values,
+		               internal_handle->segment_table,
+		               internal_handle->header_values,
+		               internal_handle->hash_values,
+		               internal_handle->hash_sections,
+		               internal_handle->sessions,
+		               internal_handle->tracks,
+		               internal_handle->acquiry_errors,
+		               chunk_index,
+		               chunk_data,
+		               input_data_size,
+		               NULL,
+		               error );
+
+		if( write_count <= 0 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_IO,
+			 LIBCERROR_IO_ERROR_WRITE_FAILED,
+			 "%s: unable to write new chunk: %" PRIu64 ".",
+			 function,
+			 chunk_index );
+
+			return( -1 );
+		}
+		if( libewf_chunk_data_free(
+		     &chunk_data,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
+			 "%s: unable to free chunk data: %" PRIu64 ".",
+			 function,
+			 chunk_index );
+
+			return( -1 );
+		}
+		if( write_count_out != NULL )
+		{
+			*write_count_out = write_count;
+		}
+		return( 1 );
+	}
+	if( libewf_internal_handle_get_checksum_scheduler(
+	     internal_handle,
+	     &scheduler,
+	     error ) != 1 )
+	{
+		return( -1 );
+	}
+	if( scheduler == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_INITIALIZE_FAILED,
+		 "%s: missing checksum scheduler.",
+		 function );
+
+		return( -1 );
+	}
+	/* Determine the effective pack flags so that chunks using the special
+	 * pattern-fill or empty-block encodings (which manage their own
+	 * checksum handling) keep the proven synchronous path.
+	 */
+	effective_pack_flags = internal_handle->write_io_handle->pack_flags;
+
+	if( libewf_chunk_data_pack_determine_pack_flags(
+	     chunk_data,
+	     internal_handle->io_handle,
+	     &effective_pack_flags,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_GET_FAILED,
+		 "%s: unable to determine pack flags for chunk: %" PRIu64 ".",
+		 function,
+		 chunk_index );
+
+		return( -1 );
+	}
+	if( ( effective_pack_flags & LIBEWF_PACK_FLAG_CALCULATE_CHECKSUM ) == 0 )
+	{
+		/* Fall back to the complete synchronous pack/write path.
+		 */
+		if( libewf_chunk_data_pack(
+		     chunk_data,
+		     internal_handle->io_handle,
+		     internal_handle->write_io_handle->compressed_zero_byte_empty_block,
+		     internal_handle->write_io_handle->compressed_zero_byte_empty_block_size,
+		     internal_handle->write_io_handle->pack_flags,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_GENERIC,
+			 "%s: unable to pack chunk: %" PRIu64 " data.",
+			 function,
+			 chunk_index );
+
+			return( -1 );
+		}
+		write_count = libewf_write_io_handle_write_new_chunk(
+		               internal_handle->write_io_handle,
+		               internal_handle->io_handle,
+		               file_io_pool,
+		               internal_handle->media_values,
+		               internal_handle->segment_table,
+		               internal_handle->header_values,
+		               internal_handle->hash_values,
+		               internal_handle->hash_sections,
+		               internal_handle->sessions,
+		               internal_handle->tracks,
+		               internal_handle->acquiry_errors,
+		               chunk_index,
+		               chunk_data,
+		               input_data_size,
+		               NULL,
+		               error );
+
+		if( write_count <= 0 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_IO,
+			 LIBCERROR_IO_ERROR_WRITE_FAILED,
+			 "%s: unable to write new chunk: %" PRIu64 ".",
+			 function,
+			 chunk_index );
+
+			return( -1 );
+		}
+		if( libewf_chunk_data_free(
+		     &chunk_data,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
+			 "%s: unable to free chunk data: %" PRIu64 ".",
+			 function,
+			 chunk_index );
+
+			return( -1 );
+		}
+		if( write_count_out != NULL )
+		{
+			*write_count_out = write_count;
+		}
+		return( 1 );
+	}
+	/* Pack the payload only; the checksum trailer (and any alignment
+	 * padding) is finalized once the offloaded checksum is available.
+	 */
+	offload_pack_flags = effective_pack_flags;
+
+	offload_pack_flags &= (uint8_t) ~( LIBEWF_PACK_FLAG_CALCULATE_CHECKSUM
+	                                 | LIBEWF_PACK_FLAG_ADD_ALIGNMENT_PADDING );
+
+	if( libewf_chunk_data_pack(
+	     chunk_data,
+	     internal_handle->io_handle,
+	     internal_handle->write_io_handle->compressed_zero_byte_empty_block,
+	     internal_handle->write_io_handle->compressed_zero_byte_empty_block_size,
+	     offload_pack_flags,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_GENERIC,
+		 "%s: unable to pack chunk: %" PRIu64 " data.",
+		 function,
+		 chunk_index );
+
+		return( -1 );
+	}
+	checksum_payload_size = chunk_data->data_size;
+
+	internal_handle->number_of_checksum_chunks++;
+	internal_handle->number_of_checksum_bytes += checksum_payload_size;
+
+	if( internal_handle->checksum_mode == LIBEWF_CHECKSUM_MODE_PARALLEL )
+	{
+		if( libewf_checksum_scheduler_submit_adler32(
+		     scheduler,
+		     chunk_data->data,
+		     checksum_payload_size,
+		     1,
+		     0,
+		     &checksum_job,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+			 "%s: unable to submit checksum job for chunk: %" PRIu64 ".",
+			 function,
+			 chunk_index );
+
+			return( -1 );
+		}
+		pipeline_entry = (libewf_checksum_pipeline_entry_t *) memory_allocate_structure(
+		                  libewf_checksum_pipeline_entry_t );
+
+		if( pipeline_entry == NULL )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_MEMORY,
+			 LIBCERROR_MEMORY_ERROR_INSUFFICIENT,
+			 "%s: unable to create pipeline entry.",
+			 function );
+
+			libewf_checksum_job_free(
+			 &checksum_job,
+			 NULL );
+			return( -1 );
+		}
+		if( memory_set(
+		     pipeline_entry,
+		     0,
+		     sizeof( libewf_checksum_pipeline_entry_t ) ) == NULL )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_MEMORY,
+			 LIBCERROR_MEMORY_ERROR_SET_FAILED,
+			 "%s: unable to clear pipeline entry.",
+			 function );
+
+			libewf_checksum_job_free(
+			 &checksum_job,
+			 NULL );
+			memory_free(
+			 pipeline_entry );
+			return( -1 );
+		}
+		pipeline_entry->chunk_index       = chunk_index;
+		pipeline_entry->chunk_data       = chunk_data;
+		pipeline_entry->input_data_size = input_data_size;
+		pipeline_entry->checksum_job     = checksum_job;
+
+		if( libcdata_array_append_entry(
+		     internal_handle->checksum_pipeline,
+		     &entry_index,
+		     (intptr_t *) pipeline_entry,
+		     error ) != 1 )
+		{
+			libcerror_error_set(
+			 error,
+			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+			 LIBCERROR_RUNTIME_ERROR_APPEND_FAILED,
+			 "%s: unable to append pipeline entry for chunk: %" PRIu64 ".",
+			 function,
+			 chunk_index );
+
+			libewf_checksum_job_free(
+			 &( pipeline_entry->checksum_job ),
+			 NULL );
+			memory_free(
+			 pipeline_entry );
+			return( -1 );
+		}
+		if( libewf_checksum_scheduler_get_number_of_worker_threads(
+		     scheduler,
+		     &number_of_worker_threads,
+		     error ) != 1 )
+		{
+			return( -1 );
+		}
+		/* Keep at most one in-flight checksum job per worker thread;
+		 * draining the oldest entry applies backpressure and keeps
+		 * chunks in file order.
+		 */
+		if( libewf_internal_handle_drain_checksum_pipeline(
+		     internal_handle,
+		     file_io_pool,
+		     0,
+		     number_of_worker_threads,
+		     write_count_out,
+		     error ) != 1 )
+		{
+			return( -1 );
+		}
+		return( 1 );
+	}
+	/* LIBEWF_CHECKSUM_MODE_DEFERRED */
+	if( libewf_checksum_scheduler_submit_adler32(
+	     scheduler,
+	     chunk_data->data,
+	     checksum_payload_size,
+	     1,
+	     1,
+	     &checksum_job,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to submit deferred checksum job for chunk: %" PRIu64 ".",
+		 function,
+		 chunk_index );
+
+		return( -1 );
+	}
+	/* Write the chunk with a zero placeholder checksum; the real value is
+	 * backfilled in place at close.
+	 */
+	if( libewf_chunk_data_append_checksum_and_padding(
+	     chunk_data,
+	     0,
+	     1,
+	     ( ( effective_pack_flags & LIBEWF_PACK_FLAG_ADD_ALIGNMENT_PADDING ) != 0 ) ? 1 : 0,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to append placeholder checksum for chunk: %" PRIu64 ".",
+		 function,
+		 chunk_index );
+
+		libewf_checksum_job_free(
+		 &checksum_job,
+		 NULL );
+		return( -1 );
+	}
+	write_count = libewf_write_io_handle_write_new_chunk(
+	               internal_handle->write_io_handle,
+	               internal_handle->io_handle,
+	               file_io_pool,
+	               internal_handle->media_values,
+	               internal_handle->segment_table,
+	               internal_handle->header_values,
+	               internal_handle->hash_values,
+	               internal_handle->hash_sections,
+	               internal_handle->sessions,
+	               internal_handle->tracks,
+	               internal_handle->acquiry_errors,
+	               chunk_index,
+	               chunk_data,
+	               input_data_size,
+	               &chunk_offset,
+	               error );
+
+	if( write_count <= 0 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_IO,
+		 LIBCERROR_IO_ERROR_WRITE_FAILED,
+		 "%s: unable to write new chunk: %" PRIu64 ".",
+		 function,
+		 chunk_index );
+
+		libewf_checksum_job_free(
+		 &checksum_job,
+		 NULL );
+		return( -1 );
+	}
+	/* chunk_offset is reported by write_new_chunk as the start of the
+	 * chunk data (before any section-end/table bytes that a chunks
+	 * section roll may append). The checksum trailer starts right after
+	 * the checksummed payload.
+	 */
+	backfill_entry = (libewf_checksum_backfill_entry_t *) memory_allocate_structure(
+	                  libewf_checksum_backfill_entry_t );
+
+	if( backfill_entry == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_MEMORY,
+		 LIBCERROR_MEMORY_ERROR_INSUFFICIENT,
+		 "%s: unable to create backfill entry.",
+		 function );
+
+		libewf_checksum_job_free(
+		 &checksum_job,
+		 NULL );
+		return( -1 );
+	}
+	if( memory_set(
+	     backfill_entry,
+	     0,
+	     sizeof( libewf_checksum_backfill_entry_t ) ) == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_MEMORY,
+		 LIBCERROR_MEMORY_ERROR_SET_FAILED,
+		 "%s: unable to clear backfill entry.",
+		 function );
+
+		libewf_checksum_job_free(
+		 &checksum_job,
+		 NULL );
+		memory_free(
+		 backfill_entry );
+		return( -1 );
+	}
+	backfill_entry->file_io_pool_entry = internal_handle->write_io_handle->current_file_io_pool_entry;
+	backfill_entry->checksum_offset    = chunk_offset + (off64_t) checksum_payload_size;
+	backfill_entry->checksum_job       = checksum_job;
+
+	if( libcdata_array_append_entry(
+	     internal_handle->checksum_backfill,
+	     &entry_index,
+	     (intptr_t *) backfill_entry,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_APPEND_FAILED,
+		 "%s: unable to append backfill entry for chunk: %" PRIu64 ".",
+		 function,
+		 chunk_index );
+
+		libewf_checksum_job_free(
+		 &( backfill_entry->checksum_job ),
+		 NULL );
+		memory_free(
+		 backfill_entry );
+		return( -1 );
+	}
+	if( libewf_chunk_data_free(
+	     &chunk_data,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
+		 "%s: unable to free chunk data: %" PRIu64 ".",
+		 function,
+		 chunk_index );
+
+		return( -1 );
+	}
+	if( write_count_out != NULL )
+	{
+		*write_count_out = write_count;
+	}
+	return( 1 );
+}
+
 /* Writes (media) data at the current offset from a buffer using a Basic File IO (bfio) pool
  * the necessary settings of the write values must have been made
  * Will initialize write if necessary
@@ -5013,65 +6253,34 @@ ssize_t libewf_internal_handle_write_buffer_to_file_io_pool(
 		{
 			input_data_size = internal_handle->chunk_data->data_size;
 
-			if( libewf_chunk_data_pack(
+			/* Ownership of the chunk data is transferred to the
+			 * checksum processing helper, which frees it after the
+			 * chunk has been written (synchronous and deferred
+			 * modes) or when the pipeline entry is drained (parallel
+			 * mode).
+			 */
+			if( libewf_internal_handle_process_completed_chunk(
+			     internal_handle,
+			     file_io_pool,
+			     chunk_index,
 			     internal_handle->chunk_data,
-			     internal_handle->io_handle,
-			     internal_handle->write_io_handle->compressed_zero_byte_empty_block,
-			     internal_handle->write_io_handle->compressed_zero_byte_empty_block_size,
-			     internal_handle->write_io_handle->pack_flags,
+			     input_data_size,
+			     &write_count,
 			     error ) != 1 )
 			{
 				libcerror_error_set(
 				 error,
 				 LIBCERROR_ERROR_DOMAIN_RUNTIME,
 				 LIBCERROR_RUNTIME_ERROR_GENERIC,
-				 "%s: unable to pack chunk: %" PRIu64 " data.",
+				 "%s: unable to process chunk: %" PRIu64 " data.",
 				 function,
 				 chunk_index );
 
-				return( -1 );
-			}
-			write_count = libewf_write_io_handle_write_new_chunk(
-			               internal_handle->write_io_handle,
-			               internal_handle->io_handle,
-			               file_io_pool,
-			               internal_handle->media_values,
-			               internal_handle->segment_table,
-			               internal_handle->header_values,
-			               internal_handle->hash_values,
-			               internal_handle->hash_sections,
-			               internal_handle->sessions,
-			               internal_handle->tracks,
-			               internal_handle->acquiry_errors,
-			               chunk_index,
-			               internal_handle->chunk_data,
-			               input_data_size,
-			               error );
-
-			if( write_count <= 0 )
-			{
-				libcerror_error_set(
-				 error,
-				 LIBCERROR_ERROR_DOMAIN_IO,
-				 LIBCERROR_IO_ERROR_WRITE_FAILED,
-				 "%s: unable to write new chunk.",
-				 function );
+				internal_handle->chunk_data = NULL;
 
 				return( -1 );
 			}
-			if( libewf_chunk_data_free(
-			     &( internal_handle->chunk_data ),
-			     error ) != 1 )
-			{
-				libcerror_error_set(
-				 error,
-				 LIBCERROR_ERROR_DOMAIN_RUNTIME,
-				 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
-				 "%s: unable to free chunk data.",
-				 function );
-
-				return( -1 );
-			}
+			internal_handle->chunk_data = NULL;
 		}
 		chunk_index      += 1;
 		chunk_data_offset = 0;
@@ -5860,6 +7069,7 @@ ssize_t libewf_internal_handle_write_data_chunk_to_file_io_pool(
 	               current_chunk_index,
 	               internal_data_chunk->chunk_data,
 	               data_size,
+	               NULL,
 	               error );
 
 	if( write_count < 0 )
@@ -6091,63 +7301,88 @@ ssize_t libewf_internal_handle_write_finalize_file_io_pool(
 		}
 		input_data_size = internal_handle->chunk_data->data_size;
 
-		if( libewf_chunk_data_pack(
+		if( libewf_internal_handle_process_completed_chunk(
+		     internal_handle,
+		     file_io_pool,
+		     chunk_index,
 		     internal_handle->chunk_data,
-		     internal_handle->io_handle,
-		     internal_handle->write_io_handle->compressed_zero_byte_empty_block,
-		     internal_handle->write_io_handle->compressed_zero_byte_empty_block_size,
-		     internal_handle->write_io_handle->pack_flags,
+		     input_data_size,
+		     &write_count,
 		     error ) != 1 )
 		{
 			libcerror_error_set(
 			 error,
 			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
 			 LIBCERROR_RUNTIME_ERROR_GENERIC,
-			 "%s: unable to pack chunk: %" PRIu64 " data.",
+			 "%s: unable to finalize chunk: %" PRIu64 " data.",
 			 function,
 			 chunk_index );
 
-			return( -1 );
-		}
-		write_count = libewf_write_io_handle_write_new_chunk(
-			       internal_handle->write_io_handle,
-			       internal_handle->io_handle,
-			       file_io_pool,
-			       internal_handle->media_values,
-			       internal_handle->segment_table,
-			       internal_handle->header_values,
-			       internal_handle->hash_values,
-			       internal_handle->hash_sections,
-			       internal_handle->sessions,
-			       internal_handle->tracks,
-			       internal_handle->acquiry_errors,
-			       chunk_index,
-			       internal_handle->chunk_data,
-			       input_data_size,
-			       error );
-
-		if( write_count <= 0 )
-		{
-			libcerror_error_set(
-			 error,
-			 LIBCERROR_ERROR_DOMAIN_IO,
-			 LIBCERROR_IO_ERROR_WRITE_FAILED,
-			 "%s: unable to write new chunk.",
-			 function );
+			internal_handle->chunk_data = NULL;
 
 			return( -1 );
 		}
 		write_finalize_count += write_count;
 
-		if( libewf_chunk_data_free(
-		     &( internal_handle->chunk_data ),
-		     error ) != 1 )
+		internal_handle->chunk_data = NULL;
+	}
+	/* Flush any chunks still waiting in the parallel checksum pipeline so
+	 * that all chunk data is written before the section tables are built.
+	 */
+	if( libewf_internal_handle_drain_checksum_pipeline(
+	     internal_handle,
+	     file_io_pool,
+	     1,
+	     0,
+	     &write_count,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_GENERIC,
+		 "%s: unable to drain checksum pipeline.",
+		 function );
+
+		return( -1 );
+	}
+	/* Deferred mode: all chunk data and placeholder checksum trailers are
+	 * on disk and the segment file handle is still open. Backfill the
+	 * calculated checksums in place now (before the section tables and
+	 * the segment close run), so the positioned writes use the open
+	 * handle and cannot trigger a truncating reopen. The positioned
+	 * writes move the file offset; restore the sequential write position
+	 * so the following section writes append at the correct location.
+	 */
+	if( libewf_internal_handle_backfill_deferred_checksums(
+	     internal_handle,
+	     file_io_pool,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_IO,
+		 LIBCERROR_IO_ERROR_WRITE_FAILED,
+		 "%s: unable to backfill deferred chunk checksums.",
+		 function );
+
+		return( -1 );
+	}
+	if( ( internal_handle->write_io_handle->current_segment_file != NULL )
+	 && ( internal_handle->write_io_handle->current_file_io_pool_entry >= 0 ) )
+	{
+		if( libbfio_pool_seek_offset(
+		     file_io_pool,
+		     internal_handle->write_io_handle->current_file_io_pool_entry,
+		     internal_handle->write_io_handle->current_segment_file->current_offset,
+		     SEEK_SET,
+		     error ) == (off64_t) -1 )
 		{
 			libcerror_error_set(
 			 error,
-			 LIBCERROR_ERROR_DOMAIN_RUNTIME,
-			 LIBCERROR_RUNTIME_ERROR_FINALIZE_FAILED,
-			 "%s: unable to free chunk data.",
+			 LIBCERROR_ERROR_DOMAIN_IO,
+			 LIBCERROR_IO_ERROR_SEEK_FAILED,
+			 "%s: unable to restore sequential write offset.",
 			 function );
 
 			return( -1 );
@@ -9288,6 +10523,331 @@ int libewf_handle_get_sectors_per_chunk(
 		goto on_error;
 	}
 	*sectors_per_chunk = internal_handle->media_values->sectors_per_chunk;
+
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	if( libcthreads_read_write_lock_release_for_read(
+	     internal_handle->read_write_lock,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to release read/write lock for reading.",
+		 function );
+
+		return( -1 );
+	}
+#endif
+	return( 1 );
+
+on_error:
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	libcthreads_read_write_lock_release_for_read(
+	 internal_handle->read_write_lock,
+	 NULL );
+#endif
+	return( -1 );
+}
+
+/* Retrieves the chunk checksum calculation mode and worker thread count
+ * Returns 1 if successful or -1 on error
+ */
+int libewf_handle_get_checksum_mode(
+     libewf_handle_t *handle,
+     int *checksum_mode,
+     int *number_of_threads,
+     libcerror_error_t **error )
+{
+	libewf_internal_handle_t *internal_handle = NULL;
+	static char *function                     = "libewf_handle_get_checksum_mode";
+
+	if( handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( checksum_mode == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid checksum mode.",
+		 function );
+
+		return( -1 );
+	}
+	if( number_of_threads == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid number of threads.",
+		 function );
+
+		return( -1 );
+	}
+	internal_handle = (libewf_internal_handle_t *) handle;
+
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	if( libcthreads_read_write_lock_grab_for_read(
+	     internal_handle->read_write_lock,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to grab read/write lock for reading.",
+		 function );
+
+		return( -1 );
+	}
+#endif
+	*checksum_mode      = (int) internal_handle->checksum_mode;
+	*number_of_threads  = internal_handle->number_of_checksum_threads;
+
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	if( libcthreads_read_write_lock_release_for_read(
+	     internal_handle->read_write_lock,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to release read/write lock for reading.",
+		 function );
+
+		return( -1 );
+	}
+#endif
+	return( 1 );
+}
+
+/* Sets the chunk checksum calculation mode and worker thread count
+ * Returns 1 if successful or -1 on error
+ */
+int libewf_handle_set_checksum_mode(
+     libewf_handle_t *handle,
+     int checksum_mode,
+     int number_of_threads,
+     libcerror_error_t **error )
+{
+	libewf_internal_handle_t *internal_handle = NULL;
+	static char *function                     = "libewf_handle_set_checksum_mode";
+
+	if( handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( ( checksum_mode != LIBEWF_CHECKSUM_MODE_SYNC )
+	 && ( checksum_mode != LIBEWF_CHECKSUM_MODE_PARALLEL )
+	 && ( checksum_mode != LIBEWF_CHECKSUM_MODE_DEFERRED ) )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_UNSUPPORTED_VALUE,
+		 "%s: unsupported checksum mode: %d.",
+		 function,
+		 checksum_mode );
+
+		return( -1 );
+	}
+	internal_handle = (libewf_internal_handle_t *) handle;
+
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	if( libcthreads_read_write_lock_grab_for_write(
+	     internal_handle->read_write_lock,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to grab read/write lock for writing.",
+		 function );
+
+		return( -1 );
+	}
+#endif
+	if( internal_handle->read_io_handle != NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: checksum mode cannot be set on a read-only handle.",
+		 function );
+
+		goto on_error;
+	}
+	if( ( internal_handle->write_io_handle != NULL )
+	 && ( ( internal_handle->write_io_handle->values_initialized != 0 )
+	      || ( internal_handle->write_io_handle->number_of_chunks_written != 0 ) ) )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: checksum mode cannot be changed after the first write.",
+		 function );
+
+		goto on_error;
+	}
+	/* This is the explicit declaration of the checksum policy. The
+	 * library default remains LIBEWF_CHECKSUM_MODE_SYNC; callers that
+	 * want eager (non-deferred) behavior must declare it explicitly.
+	 */
+	internal_handle->checksum_mode          = (uint8_t) checksum_mode;
+	internal_handle->number_of_checksum_threads = number_of_threads;
+
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	if( libcthreads_read_write_lock_release_for_write(
+	     internal_handle->read_write_lock,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to release read/write lock for writing.",
+		 function );
+
+		return( -1 );
+	}
+#endif
+	return( 1 );
+
+on_error:
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	libcthreads_read_write_lock_release_for_write(
+	 internal_handle->read_write_lock,
+	 NULL );
+#endif
+	return( -1 );
+}
+
+/* Retrieves statistics about offloaded chunk checksum calculations
+ * Returns 1 if successful or -1 on error
+ */
+int libewf_handle_get_checksum_statistics(
+     libewf_handle_t *handle,
+     uint64_t *number_of_chunks,
+     uint64_t *number_of_bytes,
+     int *number_of_worker_threads,
+     libcerror_error_t **error )
+{
+	libewf_internal_handle_t *internal_handle = NULL;
+	static char *function                     = "libewf_handle_get_checksum_statistics";
+
+	if( handle == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid handle.",
+		 function );
+
+		return( -1 );
+	}
+	if( number_of_chunks == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid number of chunks.",
+		 function );
+
+		return( -1 );
+	}
+	if( number_of_bytes == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid number of bytes.",
+		 function );
+
+		return( -1 );
+	}
+	if( number_of_worker_threads == NULL )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_ARGUMENTS,
+		 LIBCERROR_ARGUMENT_ERROR_INVALID_VALUE,
+		 "%s: invalid number of worker threads.",
+		 function );
+
+		return( -1 );
+	}
+	internal_handle = (libewf_internal_handle_t *) handle;
+
+#if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
+	if( libcthreads_read_write_lock_grab_for_read(
+	     internal_handle->read_write_lock,
+	     error ) != 1 )
+	{
+		libcerror_error_set(
+		 error,
+		 LIBCERROR_ERROR_DOMAIN_RUNTIME,
+		 LIBCERROR_RUNTIME_ERROR_SET_FAILED,
+		 "%s: unable to grab read/write lock for reading.",
+		 function );
+
+		return( -1 );
+	}
+#endif
+	if( internal_handle->checksum_scheduler != NULL )
+	{
+		if( libewf_checksum_scheduler_get_number_of_jobs(
+		     internal_handle->checksum_scheduler,
+		     number_of_chunks,
+		     error ) != 1 )
+		{
+			goto on_error;
+		}
+		if( libewf_checksum_scheduler_get_number_of_bytes(
+		     internal_handle->checksum_scheduler,
+		     number_of_bytes,
+		     error ) != 1 )
+		{
+			goto on_error;
+		}
+		if( libewf_checksum_scheduler_get_number_of_worker_threads(
+		     internal_handle->checksum_scheduler,
+		     number_of_worker_threads,
+		     error ) != 1 )
+		{
+			goto on_error;
+		}
+	}
+	else
+	{
+		*number_of_chunks         = internal_handle->number_of_checksum_chunks;
+		*number_of_bytes          = internal_handle->number_of_checksum_bytes;
+		*number_of_worker_threads = 0;
+	}
 
 #if defined( HAVE_LIBEWF_MULTI_THREAD_SUPPORT )
 	if( libcthreads_read_write_lock_release_for_read(

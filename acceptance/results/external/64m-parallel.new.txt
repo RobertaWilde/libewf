@@ -1,0 +1,13 @@
+ewfverify 20261110
+
+Verify started at: Dec 04, 2026 09:54:56
+This could take a while.
+
+Verify completed at: Dec 04, 2026 09:54:57
+
+Read: 64 MiB (67108864 bytes) in 1 second(s) with 64 MiB/s (67108864 bytes/second)
+
+MD5 hash stored in file:		N/A
+MD5 hash calculated over data:		3a9b07b78ade6ca5d585fd538213aa1a
+
+ewfverify: SUCCESS

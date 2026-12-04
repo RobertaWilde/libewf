@@ -196,6 +196,28 @@ enum LIBEWF_CHUNK_IO_FLAGS
 	LIBEWF_CHUNK_IO_FLAG_IS_PACKED				= 0x04,
 };
 
+/* The chunk checksum calculation modes used by the write path
+ *
+ * LIBEWF_CHECKSUM_MODE_SYNC calculates the Adler-32 checksum inline on the
+ * calling thread before the chunk is written. This is the default and
+ * preserves the historical write behavior.
+ * LIBEWF_CHECKSUM_MODE_PARALLEL calculates chunk checksums concurrently on
+ * a worker thread pool. Every checksum is completed and attached to the
+ * chunk before the chunk is written, so the on-disk image is identical to
+ * the synchronous path.
+ * LIBEWF_CHECKSUM_MODE_DEFERRED calculates chunk checksums on the worker
+ * pool while chunks are written with a placeholder checksum. The checksums
+ * are backfilled into the chunk trailers when the handle is finalized. This
+ * maximizes write throughput; checksum integrity is only guaranteed once the
+ * handle has been closed successfully.
+ */
+enum LIBEWF_CHECKSUM_MODES
+{
+	LIBEWF_CHECKSUM_MODE_SYNC				= 0,
+	LIBEWF_CHECKSUM_MODE_PARALLEL				= 1,
+	LIBEWF_CHECKSUM_MODE_DEFERRED				= 2
+};
+
 /* The chunk data item flags definitions
  */
 enum LIBEWF_CHUNK_DATA_ITEM_FLAGS

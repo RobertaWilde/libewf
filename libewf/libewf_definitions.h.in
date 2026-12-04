@@ -205,6 +205,15 @@ enum LIBEWF_CHUNK_IO_FLAGS
 	LIBEWF_CHUNK_IO_FLAG_IS_PACKED				= 0x04,
 };
 
+/* The chunk checksum calculation modes used by the write path
+ */
+enum LIBEWF_CHECKSUM_MODES
+{
+	LIBEWF_CHECKSUM_MODE_SYNC				= 0,
+	LIBEWF_CHECKSUM_MODE_PARALLEL				= 1,
+	LIBEWF_CHECKSUM_MODE_DEFERRED				= 2
+};
+
 /* The chunk data item flags definitions
  */
 enum LIBEWF_CHUNK_DATA_ITEM_FLAGS

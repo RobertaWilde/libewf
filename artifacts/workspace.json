@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid66754",
+  "B": "/home/dev/feedback/uid66754",
+  "sha": "0add8083898ee2c090849e25b6c47d0f5d224af8",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "libyal",
+    "repo": "libewf",
+    "sha": "0add8083898ee2c090849e25b6c47d0f5d224af8"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "libewf",
+    "cloneUrl": "https://github.com/RobertaWilde/libewf.git"
+  },
+  "at": "2026-12-03T22:50:02.440Z"
+}

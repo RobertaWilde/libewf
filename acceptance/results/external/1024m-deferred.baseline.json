@@ -1,0 +1,9 @@
+{
+  "key": "1024m-deferred.baseline",
+  "tool": "baseline-ewfverify-20261110",
+  "rc": 0,
+  "result": "SUCCESS",
+  "md5": "cdfca97ddb9533279a415364e12ffa2d",
+  "image": "/dev/shm/libewf-checksum-acceptance/1024m-deferred-r3.E01",
+  "log": "/home/dev/feedback/uid66754/acceptance/results/external/1024m-deferred.baseline.txt"
+}
